@@ -89,7 +89,7 @@ DECK_LINK_RE = re.compile(
 )
 DECK_CARD_RE = re.compile(
     r'<a\b[^>]*class="[^"]*\bdeck-card\b[^"]*"'
-    r'[^>]*data-card-id="(\d+)"[^>]*>',
+    r'[^>]*data-card-id="([^"]+)"[^>]*>',
     re.IGNORECASE,
 )
 
@@ -97,6 +97,16 @@ DECK_CARD_RE = re.compile(
 def mm(value):
     """Convert millimeters to PDF points."""
     return value * MM_TO_PT
+
+
+def _id_sort_key(card_id):
+    s = str(card_id).strip()
+    return (0, int(s), s) if s.isdigit() else (1, 0, s.casefold())
+
+
+def format_card_id(card_id):
+    s = str(card_id).strip()
+    return f"{int(s):03d}" if s.isdigit() else s
 
 
 def _http_get(url, timeout=45):
@@ -114,7 +124,7 @@ def parse_database(page_html):
     """Extract cards from the Card Database page's data-* attributes."""
     cards = []
     for tag in CONTAINER_RE.findall(page_html):
-        card_id = _attr(tag, "data-id")
+        card_id = _attr(tag, "data-id").strip()
         name = _attr(tag, "data-name")
         if not card_id or not name:
             continue
@@ -124,7 +134,7 @@ def parse_database(page_html):
             if match:
                 set_ids.append(int(match.group(1)))
         cards.append({
-            "id": int(card_id),
+            "id": card_id,
             "name": name,
             "image": _attr(tag, "data-card-image"),
             "custom": _attr(tag, "data-custom").lower() == "true",
@@ -155,7 +165,7 @@ def resolve_set(query):
 
 def cards_in_set(cards, set_index):
     matched = [card for card in cards if set_index in card["set_ids"]]
-    matched.sort(key=lambda card: (card["name"].casefold(), card["id"]))
+    matched.sort(key=lambda card: (card["name"].casefold(), _id_sort_key(card["id"])))
     return matched
 
 
@@ -172,7 +182,7 @@ def parse_deck_listing(page_html):
 
 def parse_deck_card_ids(page_html):
     """Extract every card ID from a deck, including repeated copies."""
-    return [int(match.group(1)) for match in DECK_CARD_RE.finditer(page_html)]
+    return [match.group(1).strip() for match in DECK_CARD_RE.finditer(page_html)]
 
 
 def fetch_decks(progress=None):
@@ -287,7 +297,8 @@ def download_set_pack(set_query, zip_path, progress=None):
             except Exception as exc:
                 failed.append(f"{card['name']} (ID {card['id']}): {exc}")
                 continue
-            filename = f"{card['id']:03d}_{safe_filename(card['name'])}{ext}"
+            formatted_id = format_card_id(card["id"])
+            filename = f"{formatted_id}_{safe_filename(card['name'])}{ext}"
             dest = os.path.join(folder, filename)
             with open(dest, "wb") as handle:
                 handle.write(data)
@@ -318,7 +329,7 @@ def download_deck_pack(deck_id, deck_name, zip_path, progress=None):
     cards_by_id = {
         card["id"]: card for card in parse_database(database_page)
     }
-    missing_ids = sorted(set(card_ids) - cards_by_id.keys())
+    missing_ids = sorted(set(card_ids) - cards_by_id.keys(), key=_id_sort_key)
     if missing_ids:
         missing = ", ".join(str(card_id) for card_id in missing_ids)
         raise ValueError(
@@ -363,8 +374,9 @@ def download_deck_pack(deck_id, deck_name, zip_path, progress=None):
             copy_suffix = (
                 f"_copy{copy_number:02d}" if copy_counts[card_id] > 1 else ""
             )
+            formatted_id = format_card_id(card_id)
             filename = (
-                f"{card_id:03d}_{safe_filename(card['name'])}"
+                f"{formatted_id}_{safe_filename(card['name'])}"
                 f"{copy_suffix}{ext}"
             )
             dest = os.path.join(folder, filename)
