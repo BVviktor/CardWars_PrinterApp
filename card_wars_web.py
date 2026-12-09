@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import traceback
 import threading
 from urllib.parse import urlsplit
 import uuid
@@ -391,10 +392,12 @@ class CardWarsWebHandler(BaseHTTPRequestHandler):
                 "failures": failures,
             })
         except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            traceback.print_exc()
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
             self._send_error_json(400, str(exc))
         except Exception as exc:
+            traceback.print_exc()
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
             self.log_error("Card Dweeb download failed: %s", exc)
