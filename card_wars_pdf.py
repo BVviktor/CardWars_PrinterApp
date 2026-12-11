@@ -46,6 +46,7 @@ MM_TO_PT = 72.0 / 25.4
 # GitHub image repository: github.com/itderrickh/CardWarsData
 CARDDWEEB = "https://www.carddweeb.com"
 DATABASE_URL = f"{CARDDWEEB}/CardDatabase"
+DARKLANDS_DATABASE_URL = f"{CARDDWEEB}/Darklands/CardDatabase"
 DECKS_URL = f"{CARDDWEEB}/Decks"
 OFFICIAL_DECKS_URL = f"{CARDDWEEB}/Decks/User?userId=0"
 GITHUB_IMAGES = (
@@ -78,8 +79,16 @@ SETS = [
     "Kickstarter #3",
 ]
 
+CARD_ELEMENT_RE = re.compile(
+    r'<a\b[^>]*class="[^"]*\bcard-element\b[^"]*"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
 CONTAINER_RE = re.compile(
     r'<div[^>]*class="[^"]*card-container[^"]*"[^>]*>',
+    re.IGNORECASE,
+)
+IMG_SRC_RE = re.compile(
+    r'<img\b[^>]*\b(?:data-src|src)="([^"]+)"[^>]*>',
     re.IGNORECASE,
 )
 DECK_LINK_RE = re.compile(
@@ -120,26 +129,78 @@ def _attr(tag, name):
     return html.unescape(match.group(1)) if match else ""
 
 
+def _build_card_record(container_tag, inner_html="", href="", fallback_index=0):
+    name = _attr(container_tag, "data-name").strip()
+    if not name:
+        img_match = IMG_SRC_RE.search(inner_html)
+        if img_match:
+            alt = _attr(img_match.group(0), "alt").strip()
+            if alt:
+                name = alt
+    if not name:
+        return None
+
+    card_id = _attr(container_tag, "data-id").strip()
+    if not card_id and href:
+        href_match = re.search(r"/([^/?#]+)$", href.strip())
+        if href_match:
+            card_id = href_match.group(1).strip()
+    if not card_id:
+        card_id = f"card_{fallback_index}"
+
+    image = _attr(container_tag, "data-card-image").strip()
+    if not image:
+        img_match = IMG_SRC_RE.search(inner_html)
+        if img_match:
+            image = html.unescape(img_match.group(1)).strip()
+
+    set_ids = []
+    for token in _attr(container_tag, "data-set").split(","):
+        match = re.fullmatch(r"#(\d+)#", token.strip())
+        if match:
+            set_ids.append(int(match.group(1)))
+
+    return {
+        "id": card_id,
+        "name": name,
+        "image": image,
+        "custom": _attr(container_tag, "data-custom").lower() == "true",
+        "set_ids": set_ids,
+    }
+
+
 def parse_database(page_html):
-    """Extract cards from the Card Database page's data-* attributes."""
+    """Extract cards from the Card Database page's card elements and data-* attributes."""
     cards = []
-    for tag in CONTAINER_RE.findall(page_html):
-        card_id = _attr(tag, "data-id").strip()
-        name = _attr(tag, "data-name")
-        if not card_id or not name:
+    seen_spans = []
+
+    for anchor_match in CARD_ELEMENT_RE.finditer(page_html):
+        anchor_tag = anchor_match.group(0).split(">", 1)[0] + ">"
+        inner_html = anchor_match.group(1)
+        container_match = CONTAINER_RE.search(inner_html)
+        if not container_match:
             continue
-        set_ids = []
-        for token in _attr(tag, "data-set").split(","):
-            match = re.fullmatch(r"#(\d+)#", token.strip())
-            if match:
-                set_ids.append(int(match.group(1)))
-        cards.append({
-            "id": card_id,
-            "name": name,
-            "image": _attr(tag, "data-card-image"),
-            "custom": _attr(tag, "data-custom").lower() == "true",
-            "set_ids": set_ids,
-        })
+        card = _build_card_record(
+            container_match.group(0),
+            inner_html=inner_html,
+            href=_attr(anchor_tag, "href"),
+            fallback_index=len(cards) + 1,
+        )
+        if card:
+            cards.append(card)
+            seen_spans.append((anchor_match.start(), anchor_match.end()))
+
+    for container_match in CONTAINER_RE.finditer(page_html):
+        pos = container_match.start()
+        if any(start <= pos < end for start, end in seen_spans):
+            continue
+        card = _build_card_record(
+            container_match.group(0),
+            fallback_index=len(cards) + 1,
+        )
+        if card:
+            cards.append(card)
+
     return cards
 
 
@@ -163,8 +224,15 @@ def resolve_set(query):
     return None
 
 
-def cards_in_set(cards, set_index):
-    matched = [card for card in cards if set_index in card["set_ids"]]
+def cards_in_set(cards, set_index, set_name=None):
+    is_custom_set = (
+        set_name == "Custom Community Cards"
+        or (0 <= set_index < len(SETS) and SETS[set_index] == "Custom Community Cards")
+    )
+    matched = [
+        card for card in cards
+        if set_index in card["set_ids"] or (is_custom_set and card.get("custom"))
+    ]
     matched.sort(key=lambda card: (card["name"].casefold(), _id_sort_key(card["id"])))
     return matched
 
@@ -229,16 +297,26 @@ def safe_filename(name):
 
 
 def image_urls_for(card):
-    filename = os.path.basename(card["image"].split("?")[0])
+    raw_path = card["image"].split("?")[0].strip()
+    filename = os.path.basename(raw_path)
     folder = "custom" if card["custom"] else "regular"
-    candidates = [
-        f"{GITHUB_IMAGES}/{folder}/{filename}",
-        f"{GITHUB_IMAGES}/upload/{filename}",
-        f"{GITHUB_IMAGES}/regular/{filename}",
-        f"{CARDDWEEB}/CardImages/{folder}/{filename}",
-        f"{CARDDWEEB}/CardImages/upload/{filename}",
-        f"{CARDDWEEB}/CardImages/regular/{filename}",
-    ]
+    candidates = []
+
+    if raw_path.startswith("http://") or raw_path.startswith("https://"):
+        candidates.append(raw_path)
+    elif raw_path.startswith("/"):
+        candidates.append(f"{CARDDWEEB}{raw_path}")
+
+    if filename and filename != "image":
+        candidates.extend([
+            f"{GITHUB_IMAGES}/{folder}/{filename}",
+            f"{GITHUB_IMAGES}/upload/{filename}",
+            f"{GITHUB_IMAGES}/regular/{filename}",
+            f"{CARDDWEEB}/CardImages/{folder}/{filename}",
+            f"{CARDDWEEB}/CardImages/upload/{filename}",
+            f"{CARDDWEEB}/CardImages/regular/{filename}",
+        ])
+
     unique = []
     seen = set()
     for url in candidates:
@@ -278,9 +356,24 @@ def download_set_pack(set_query, zip_path, progress=None):
         )
     set_index, set_name = resolved
 
-    report("Downloading the Card Database...")
-    page = _http_get(DATABASE_URL).decode("utf-8", errors="replace")
-    cards = cards_in_set(parse_database(page), set_index)
+    db_url = (
+        DARKLANDS_DATABASE_URL
+        if set_name == "DarkLands Expansion"
+        else DATABASE_URL
+    )
+    report(
+        "Downloading the DarkLands Card Database..."
+        if set_name == "DarkLands Expansion"
+        else "Downloading the Card Database..."
+    )
+    page = _http_get(db_url).decode("utf-8", errors="replace")
+    all_cards = parse_database(page)
+    cards = cards_in_set(all_cards, set_index, set_name=set_name)
+    if not cards and set_name == "DarkLands Expansion" and all_cards:
+        cards = sorted(
+            all_cards,
+            key=lambda card: (card["name"].casefold(), _id_sort_key(card["id"])),
+        )
     if not cards:
         raise ValueError(f"No cards were found for the {set_name} set.")
 
